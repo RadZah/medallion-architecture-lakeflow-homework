@@ -5,6 +5,7 @@
 # MAGIC Rerun Silver with the same ID to replay the snapshot from the Bronze Delta table without calling Yahoo.
 
 # COMMAND ----------
+
 active_catalog, active_schema = spark.sql("SELECT current_catalog(), current_schema()").first()
 for name, default in {
     "catalog": active_catalog,
@@ -17,6 +18,7 @@ dbutils.widgets.dropdown("inject_bad_bar", "yes", ["yes", "no"])
 dbutils.widgets.dropdown("run_storage_lab", "no", ["yes", "no"])
 
 # COMMAND ----------
+
 import re
 
 from pyspark.sql import functions as F, Window
@@ -42,6 +44,7 @@ if not batch.take(1):
     raise ValueError(f"Batch {batch_id!r} not found in {bronze}. Copy the ID printed by Bronze.")
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Classify and quarantine
 # MAGIC Collapse exact duplicates. Reject malformed records, dates outside the requested range,
@@ -49,6 +52,7 @@ if not batch.take(1):
 # MAGIC The optional negative-volume test leaves Bronze unchanged.
 
 # COMMAND ----------
+
 prices = ("open", "high", "low", "close", "volume")
 bar_schema = "array<struct<date:string,open:double,high:double,low:double,close:double,volume:double>>"
 key = ("source", "symbol", "bar_interval", "bar_date")
@@ -82,6 +86,11 @@ valid = f"""
   AND high >= greatest(open, close, low)
   AND low <= least(open, close, high)
 """
+
+""" NEW """
+weekend_symbols = ["AAPL", "MSFT", "NVDA"]
+is_yahoo_1d = (F.col("source") == "yahoo") & (F.col("bar_interval") == "1d")  # ověř hodnotu source!
+
 classified = bars.dropDuplicates().withColumn(
     "reject_reason",
     F.when(F.col("missing_record"), F.lit("missing_or_unparseable_record"))
@@ -91,7 +100,14 @@ classified = bars.dropDuplicates().withColumn(
          AND bar_date < CAST(requested_to_exclusive AS DATE)
      """), F.lit(False)), F.lit("invalid_session_date"))
      .when(~F.coalesce(F.expr(valid), F.lit(False)), F.lit("invalid_ohlcv"))
+     # nové: víkend (1 = neděle, 7 = sobota)
+     .when(is_yahoo_1d & F.col("symbol").isin(weekend_symbols)
+           & F.dayofweek("bar_date").isin(1, 7), F.lit("weekend_session"))
+     # nové: zlomkový objem
+     .when(is_yahoo_1d & ((F.col("volume") % 1) != 0), F.lit("fractional_volume"))
 )
+""" end NEW """
+
 classified = classified.withColumn(
     "valid_versions",
     F.sum(F.col("reject_reason").isNull().cast("int")).over(Window.partitionBy(*key)),
@@ -101,7 +117,13 @@ classified = classified.withColumn(
            F.lit("conflicting_bar_key")).otherwise(F.col("reject_reason"))
 )
 
+""" NEW """
 accepted = classified.where("reject_reason IS NULL").select(*columns)
+""" end NEW """
+
+zero_volume_warnings = accepted.where(F.col("volume") == 0).count()
+print(f"zero_volume warnings for batch {batch_id}: {zero_volume_warnings}")
+
 rejected = classified.where("reject_reason IS NOT NULL").select(
     *columns, "raw_date", "reject_reason", F.lit(batch_id).alias("batch_id"),
 )
@@ -116,6 +138,7 @@ if inject_bad_bar:
     assert rejected.where("symbol = '__DQ_TEST__' AND reject_reason = 'invalid_ohlcv'").take(1)
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Write managed Delta tables
 # MAGIC A `MERGE` keeps one row per bar key in this single-writer lab. Delta's `NOT NULL` and
@@ -123,6 +146,7 @@ if inject_bad_bar:
 # MAGIC Replaying an older batch can restore older values for overlapping keys.
 
 # COMMAND ----------
+
 spark.sql(f"""
 CREATE TABLE IF NOT EXISTS {quarantine} (
   source STRING, symbol STRING, bar_interval STRING, bar_date DATE,
@@ -175,6 +199,7 @@ if inject_bad_bar:
         raise AssertionError("The Delta CHECK did not reject the negative volume.")
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Optional: compare layouts
 # MAGIC Set `run_storage_lab` to `yes` to rebuild two dedicated benchmark tables from the
@@ -182,6 +207,7 @@ if inject_bad_bar:
 # MAGIC table before and after `OPTIMIZE`. The sample is too small to measure query speed.
 
 # COMMAND ----------
+
 if dbutils.widgets.get("run_storage_lab") == "yes":
     snapshot = stored.join(accepted.select(*key), list(key), "left_semi").select(*columns).withColumn(
         "bar_month", F.trunc("bar_date", "month")
