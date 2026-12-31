@@ -14,6 +14,10 @@
 
 # COMMAND ----------
 
+
+
+# COMMAND ----------
+
 # MAGIC %pip install yfinance==1.9.0
 
 # COMMAND ----------
@@ -29,6 +33,10 @@ for name, default in {
 }.items():
     dbutils.widgets.text(name, default)
 
+
+# COMMAND ----------
+
+print({k: dbutils.widgets.get(k) for k in ("prefix", "symbols", "start", "end")})
 
 # COMMAND ----------
 
